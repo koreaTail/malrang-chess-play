@@ -183,8 +183,8 @@ const persist=()=>{try{localStorage.setItem(KEY,JSON.stringify(save))}catch(e){}
 
 /* ---------- 소리 ---------- */
 let ac=null;
-function A(){if(!ac){try{ac=new(window.AudioContext||window.webkitAudioContext)()}catch(e){}}
-  if(ac&&ac.state==='suspended')ac.resume();return ac}
+function A(){if(!ac){try{ac=new(window.AudioContext||window.webkitAudioContext)();try{navigator.audioSession.type='playback'}catch(e){}}catch(e){}}
+  if(ac&&ac.state!=='running'){const p=ac.resume();if(p)p.catch(()=>{})}return ac}
 function tone(f,d=.15,type='sine',v=.15,when=0,f2){
   const a=A();if(!a||save.mute)return;const t=a.currentTime+when;
   const o=a.createOscillator(),g=a.createGain();o.type=type;o.frequency.setValueAtTime(f,t);
@@ -204,11 +204,29 @@ const SFX={
 let voice=null;
 function pickVoice(){try{voice=speechSynthesis.getVoices().find(v=>/^ko/i.test(v.lang))||null}catch(e){}}
 if('speechSynthesis' in window){pickVoice();speechSynthesis.onvoiceschanged=pickVoice}
+/* 목소리: 미리 만든 자연스러운 음성 파일(voice/*.mp3), 없으면 기기 음성으로. 문장을 고치면 파일 이름(vh)이 바뀌니 음성도 다시 만들어요 */
+const VBUF = {}, VLOAD = {}; let VSRC = [], VTOK = 0, VBUSY = false;
+const vh = t => { let x = 0x811c9dc5; for (let i = 0; i < t.length; i++) { x ^= t.charCodeAt(i); x = Math.imul(x, 0x01000193) >>> 0; } return x.toString(16).padStart(8, '0'); };
+const vload = id => VBUF[id] ? Promise.resolve(VBUF[id]) : VLOAD[id] || (VLOAD[id] = fetch('voice/' + id + '.mp3').then(r => { if (!r.ok) throw 0; return r.arrayBuffer(); })
+  .then(ab => new Promise((ok, no) => A().decodeAudioData(ab, ok, no))).then(b => VBUF[id] = b).catch(() => { delete VLOAD[id]; return null; }));
+function hush() { VTOK++; VBUSY = false; VSRC.forEach(s => { try { s.stop(); } catch (e) {} }); VSRC = []; if ('speechSynthesis' in window) speechSynthesis.cancel(); }
+function vplay(parts, tts) {          // 말 조각을 차례로 이어서 재생
+  hush(); if (!parts.length) return; const tok = VTOK; VBUSY = true;
+  const end = () => { if (tok === VTOK) VBUSY = false; };
+  Promise.all(parts.map(p => vload(vh(p)))).then(bs => {
+    if (tok !== VTOK) return;
+    if (bs.some(b => !b)) { if ('speechSynthesis' in window) tts(end); else end(); return; }
+    const a = A(); let at = a.currentTime + .02;
+    VSRC = bs.map(b => { const s = a.createBufferSource(); s.buffer = b; s.connect(a.destination); s.start(at); at += b.duration; return s; });
+    VSRC[VSRC.length - 1].onended = end;
+  });
+}
 function speak(t){
-  if(save.mute||!('speechSynthesis' in window))return;
-  try{speechSynthesis.cancel();
-    const u=new SpeechSynthesisUtterance(t.replace(/[^\p{L}\p{N}\s.,!?]/gu,''));
-    u.lang='ko-KR';if(voice)u.voice=voice;u.rate=.92;u.pitch=1.25;speechSynthesis.speak(u)}catch(e){}}
+  if(save.mute)return;
+  const c=t.replace(/[^\p{L}\p{N}\s.,!?]/gu,'').replace(/\s+/g,' ').trim(),m=c.match(/^(.+) (기회는 \d+번!)$/);
+  vplay(m?[m[1],m[2]]:c?[c]:[],end=>{try{
+    const u=new SpeechSynthesisUtterance(c);
+    u.lang='ko-KR';if(voice)u.voice=voice;u.rate=.92;u.pitch=1.25;u.onend=u.onerror=end;speechSynthesis.speak(u)}catch(e){end()}})}
 
 /* ---------- 그림 ---------- */
 const FILL={w:{r:'#A9CBF2',b:'#CDB6F0',q:'#F5B3C8',k:'#FFD56B',p:'#B8E3A0',n:'#E8B07A'},
@@ -643,6 +661,7 @@ function applyMove(st,pi,m){
   if(p.t==='p'&&p.side==='w'&&p.y===0){p.t='q';p.promoted=true}
   return{pcs,mons,sts}}
 function solveFrom(maxD=10){
+  if(S.L.goal==='explore')return null;   /* 구경 판은 정답이 없어서 찾기 시작하면 끝나지 않음 */
   const g=S.L.goal||'stars',keep={p:S.pieces,m:S.monsters,s:S.stars};
   const goal=st=>g==='stars'?st.sts.every(q=>q.got):g==='capture'?st.mons.length===0:g==='top'?st.pcs.some(q=>q.promoted):false;
   const key=st=>st.pcs.map(p=>p.t+p.x+p.y).join(',')+'|'+st.mons.map(m=>m.x+','+m.y).join(';')+'|'+st.sts.map(q=>q.got?1:0).join('');
@@ -762,11 +781,11 @@ $('#board').addEventListener('pointerdown',e=>{
 
 /* ---------- 버튼 ---------- */
 function setSnd(){const s=save.mute?'🔇':'🔊';$('#gSnd').textContent=s;$('#mapSnd').textContent=s}
-function toggleSnd(){save.mute=!save.mute;persist();setSnd();if(save.mute){try{speechSynthesis.cancel()}catch(e){}}}
+function toggleSnd(){save.mute=!save.mute;persist();setSnd();if(save.mute)hush()}
 $('#startBtn').onclick=()=>{A();SFX.tap();openMap()};
 $('#mapBack').onclick=()=>show('title');
 $('#mapSnd').onclick=toggleSnd;$('#gSnd').onclick=toggleSnd;
-$('#gBack').onclick=()=>{clearTimeout(idleT);try{speechSynthesis.cancel()}catch(e){}openMap()};
+$('#gBack').onclick=()=>{clearTimeout(idleT);hush();openMap()};
 $('#gHint').onclick=()=>{A();showHint(false)};
 $('#bSay').onclick=()=>{A();speak(lastSay)};
 $('#wNext').onclick=()=>startLevel(nextIndex(),S.hard,S.solo);
